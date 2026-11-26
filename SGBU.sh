@@ -21,6 +21,25 @@ DIAGNOSTIC="/usr/local/bin/diagnostic.sh"
 XMB_UI="/usr/local/bin/sgbu-xmb-ui.sh"
 LOG_FILE="$HOME/install_log.txt"
 
+# RetroArch core download: ask (default), or force with a flag / env var.
+#   ./SGBU.sh --skip-cores     never download cores
+#   ./SGBU.sh --with-cores     always download cores (no prompt)
+#   SKIP_CORES=yes ./SGBU.sh   same as --skip-cores
+SKIP_CORES="${SKIP_CORES:-ask}"
+for arg in "$@"; do
+    case "$arg" in
+        --skip-cores) SKIP_CORES=yes ;;
+        --with-cores) SKIP_CORES=no ;;
+        -h|--help)
+            echo "Usage: $0 [--skip-cores | --with-cores]"
+            echo "  --skip-cores   don't download the RetroArch cores (saves a lot of time/disk)"
+            echo "  --with-cores   download all RetroArch cores without asking"
+            exit 0
+            ;;
+        *) echo "Unknown option: $arg (try --help)" >&2; exit 2 ;;
+    esac
+done
+
 # Directory this script lives in, and the bundled conf folder next to it
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF_DIR="$SCRIPT_DIR/conf"
@@ -232,6 +251,24 @@ case "$VULKAN_CHOICE" in
 esac
 
 # -------------------------------
+# 1B. RETROARCH CORES (optional, big download)
+# -------------------------------
+if [ "$SKIP_CORES" = "ask" ]; then
+    echo ""
+    echo -e "${CYAN}RetroArch cores${NC} are emulators downloaded from the libretro buildbot."
+    echo "The full set is large (several GB). You can skip it and install cores later"
+    echo "from RetroArch's Online Updater or your package manager."
+    read -r -p "Download RetroArch cores? [Y/n]: " CORES_CHOICE
+    case "${CORES_CHOICE,,}" in
+        n|no) SKIP_CORES=yes ;;
+        *)    SKIP_CORES=no ;;
+    esac
+fi
+if [ "$SKIP_CORES" = "yes" ]; then
+    echo -e "${YELLOW}Skipping RetroArch core download.${NC}"
+fi
+
+# -------------------------------
 # 2. DISTRO-SPECIFIC SETUP
 # -------------------------------
 echo -e "${YELLOW}Performing distro-specific pre-install setup...${NC}"
@@ -286,6 +323,18 @@ esac
 echo -e "${YELLOW}Installing base packages...${NC}"
 IFS=' ' read -ra BASE_PKGS <<< "$(pkgs_base)"
 pkg_install_optional "${BASE_PKGS[@]}"
+
+# -------------------------------
+# 3B. FULL-COLOUR BOOT UI (cage = tiny Wayland kiosk, foot = truecolor terminal)
+# The raw Linux console can't do truecolor, so the XMB is drawn inside these.
+# If they fail to install, the boot menu falls back to the console UI.
+# -------------------------------
+echo -e "${YELLOW}Installing cage + foot for the full-colour boot UI...${NC}"
+case "$DISTRO" in
+    arch)   pkg_install_optional cage foot ttf-dejavu ;;
+    debian) pkg_install_optional cage foot fonts-dejavu-core ;;
+    gentoo) pkg_install_optional gui-wm/cage gui-apps/foot media-fonts/dejavu ;;
+esac
 
 # -------------------------------
 # 4. INSTALL VULKAN PACKAGES
@@ -773,7 +822,11 @@ printf '%s\n' "$SPLASH_ENABLED" | sudo tee /etc/sgbu/splash.conf >/dev/null
 
 sudo rm -f /usr/local/bin/stick-calibrate.py
 sudo install -m 755 "$SCRIPT_DIR/xmb-ui.sh" "$XMB_UI"
-sudo install -m 755 "$SCRIPT_DIR/gyro-sensor.py" /usr/local/bin/sgbu-gyro-sensor.py
+if [ -f "$SCRIPT_DIR/gyro-sensor.py" ]; then
+    sudo install -m 755 "$SCRIPT_DIR/gyro-sensor.py" /usr/local/bin/sgbu-gyro-sensor.py
+else
+    echo -e "${YELLOW}!${NC} gyro-sensor.py not found next to this script - skipping (particles will just drift)."
+fi
 sudo tee "$BOOTMENU" >/dev/null << 'BOOTMENU_EOF'
 #!/usr/bin/env bash
 
@@ -785,6 +838,67 @@ MAPPER="/usr/local/bin/gamepad_to_keys.py"
 XMB_UI="/usr/local/bin/sgbu-xmb-ui.sh"
 export SGBU_GYRO_SENSOR="/usr/local/bin/sgbu-gyro-sensor.py"
 MAPPER_PID=""
+
+# --- SGBU fancy UI helpers ---------------------------------------------------
+# The raw Linux console has no truecolor. When cage + foot are installed, the
+# XMB is drawn inside a tiny fullscreen Wayland kiosk instead, which gives the
+# full-colour gradient and unicode icons. Falls back to the console UI.
+have_fancy_ui() {
+    [ "${TERM:-}" = "linux" ] || return 1
+    [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 1
+    [ -z "${SGBU_FORCE_TTY_UI:-}" ] || return 1
+    command -v cage >/dev/null 2>&1 && command -v foot >/dev/null 2>&1
+}
+
+# Sets $CHOICE. Returns non-zero if nothing was chosen (Esc / q).
+pick_choice() {
+    CHOICE=""
+    if have_fancy_ui; then
+        local out rc_file ui_rc
+        out="$(mktemp)"; rc_file="$out.rc"
+        rm -f "$rc_file"
+        cage -s -- foot --fullscreen --font="${SGBU_FONT:-DejaVu Sans Mono:size=14}" \
+            bash -c 'o=$1; shift; sleep 0.7; "$@" > "$o"; echo $? > "$o.rc"' \
+            _ "$out" "$XMB_UI" --menu "${ITEMS[@]}" >/dev/null 2>&1 || true
+        if [ -e "$rc_file" ]; then
+            CHOICE="$(cat "$out" 2>/dev/null)"
+            ui_rc="$(cat "$rc_file" 2>/dev/null)"
+            rm -f "$out" "$rc_file"
+            [ "${ui_rc:-1}" = "0" ] && [ -n "$CHOICE" ]
+            return
+        fi
+        rm -f "$out" "$rc_file"
+        SGBU_FORCE_TTY_UI=1   # cage/foot did not start: use the console UI from now on
+    fi
+    CHOICE=$("$XMB_UI" --menu "${ITEMS[@]}")
+}
+
+# RetroArch needs a display server (it can't open a window on the bare console).
+launch_retroarch() {
+    local ra rc
+    local -a cfg=()
+    ra="$(command -v retroarch)" || return 1
+    [ -f "$HOME/.config/retroarch/retroarch.cfg" ] && cfg=(--config "$HOME/.config/retroarch/retroarch.cfg")
+    {
+        echo "=== $(date '+%F %T') launching RetroArch ==="
+        if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+            "$ra" -f "${cfg[@]}"
+        elif command -v xinit >/dev/null 2>&1; then
+            xinit "$ra" -f "${cfg[@]}" -- :0 vt"${XDG_VTNR:-1}"
+        elif command -v cage >/dev/null 2>&1; then
+            cage -s -- "$ra" -f "${cfg[@]}"
+        else
+            "$ra" -f "${cfg[@]}"
+        fi
+    } 2>&1 | tee -a "$HOME/retroarch.log"
+    rc=${PIPESTATUS[0]}
+    if [ "$rc" -ne 0 ]; then
+        clear
+        echo -e "${RED}RetroArch exited with an error (code $rc). Last log lines:${NC}"
+        tail -n 15 "$HOME/retroarch.log"
+        read -rp "Press Enter to return to the menu..."
+    fi
+}
 
 show_splash() {
     local enabled=no
@@ -815,6 +929,11 @@ cleanup() {
 trap cleanup EXIT
 
 show_splash
+
+# Nicer console font on the raw TTY (best effort, needs terminus-font)
+if [ "${TERM:-}" = "linux" ] && command -v setfont >/dev/null 2>&1; then
+    setfont ter-v20b 2>/dev/null || setfont ter-v16b 2>/dev/null || true
+fi
 
 detect_sessions() {
     for f in /usr/share/xsessions/*.desktop /usr/share/wayland-sessions/*.desktop; do
@@ -935,12 +1054,12 @@ XINITRC
     startx -- :0 vt"${XDG_VTNR:-1}" 2>&1 | tee -a "$HOME/steam.log"
 
     # Restart mapper after Steam exits
-    [ -x "$MAPPER" ] && { $MAPPER & MAPPER_PID=$!; }
+    [ -x "$MAPPER" ] && { $MAPPER >/dev/null 2>&1 & MAPPER_PID=$!; }
 }
 
 # Start mapper
 if [ -x "$MAPPER" ]; then
-    $MAPPER &
+    $MAPPER >/dev/null 2>&1 &
     MAPPER_PID=$!
 fi
 
@@ -984,11 +1103,11 @@ while true; do
     ACTIONS+=("diagnostic")
     ((i++))
 
-    ITEMS+=("$i" "SETTINGS|Background Color")
+    ITEMS+=("setting-color" "SETTINGS|Background Color")
     ACTIONS+=("setting-color")
     ((i++))
 
-    ITEMS+=("$i" "SETTINGS|Icon Set")
+    ITEMS+=("setting-icons" "SETTINGS|Icon Set")
     ACTIONS+=("setting-icons")
     ((i++))
 
@@ -999,8 +1118,12 @@ while true; do
     ITEMS+=("$i" "USERS|Turn Off System")
     ACTIONS+=("shutdown")
 
-    CHOICE=$("$XMB_UI" --menu "${ITEMS[@]}") || exit 0
+    pick_choice || { sleep 1; continue; }
 
+    case "$CHOICE" in
+        setting-*) continue ;;   # handled inside the XMB UI itself
+        ''|*[!0-9]*) continue ;;
+    esac
     ACTION="${ACTIONS[$((CHOICE-1))]}"
 
     case "$ACTION" in
@@ -1008,25 +1131,20 @@ while true; do
             [ -n "$MAPPER_PID" ] && kill $MAPPER_PID 2>/dev/null
             STEAM_BIN="${ACTION#steam_gamepadui:}"
             launch_steam_xinitrc "-gamepadui" "-fullscreen" "$STEAM_BIN"
-            [ -x "$MAPPER" ] && { $MAPPER & MAPPER_PID=$!; }
+            [ -x "$MAPPER" ] && { $MAPPER >/dev/null 2>&1 & MAPPER_PID=$!; }
             ;;
 
         steam_normal:*)
             [ -n "$MAPPER_PID" ] && kill $MAPPER_PID 2>/dev/null
             STEAM_BIN="${ACTION#steam_normal:}"
             launch_steam_xinitrc "" "-fullscreen" "$STEAM_BIN"
-            [ -x "$MAPPER" ] && { $MAPPER & MAPPER_PID=$!; }
+            [ -x "$MAPPER" ] && { $MAPPER >/dev/null 2>&1 & MAPPER_PID=$!; }
             ;;
 
         retroarch)
             [ -n "$MAPPER_PID" ] && kill $MAPPER_PID 2>/dev/null
-            # Use the bundled/deployed retroarch.cfg if present, otherwise fall back to defaults
-            if [ -f "$HOME/.config/retroarch/retroarch.cfg" ]; then
-                retroarch -f --config "$HOME/.config/retroarch/retroarch.cfg" 2>&1 | tee -a "$HOME/retroarch.log"
-            else
-                retroarch -f 2>&1 | tee -a "$HOME/retroarch.log"
-            fi
-            [ -x "$MAPPER" ] && { $MAPPER & MAPPER_PID=$!; }
+            launch_retroarch
+            [ -x "$MAPPER" ] && { $MAPPER >/dev/null 2>&1 & MAPPER_PID=$!; }
             ;;
 
 bluetooth)
@@ -1056,7 +1174,7 @@ BTRC
         read -rp "Press Enter..."
     fi
 
-    [ -x "$MAPPER" ] && { $MAPPER & MAPPER_PID=$!; }
+    [ -x "$MAPPER" ] && { $MAPPER >/dev/null 2>&1 & MAPPER_PID=$!; }
     ;;
 
         session:*)
@@ -1080,7 +1198,7 @@ exec $SESSION_EXEC
 XINITRC
             chmod +x "$HOME/.xinitrc"
             startx 2>&1 | tee -a "$HOME/xsession.log"
-            [ -x "$MAPPER" ] && { $MAPPER & MAPPER_PID=$!; }
+            [ -x "$MAPPER" ] && { $MAPPER >/dev/null 2>&1 & MAPPER_PID=$!; }
             ;;
 
         shell)
@@ -1329,14 +1447,18 @@ fi
 # -------------------------------
 # 15. RETROARCH CORES
 # -------------------------------
-echo -e "${YELLOW}Downloading RetroArch cores...${NC}"
-mkdir -p "$HOME/.config/retroarch/cores"
-if command -v wget >/dev/null; then
-    cd "$HOME/.config/retroarch/cores/"
-    wget -q -r -np -nd -R "index.html*" -A "*.zip" \
-        https://buildbot.libretro.com/nightly/linux/x86_64/latest/ 2>/dev/null || true
-    for z in *.zip; do [ -f "$z" ] && unzip -o "$z" && rm "$z"; done
-    cd - >/dev/null
+if [ "$SKIP_CORES" = "yes" ]; then
+    echo -e "${YELLOW}RetroArch cores: skipped (use RetroArch > Online Updater > Core Downloader later).${NC}"
+else
+    echo -e "${YELLOW}Downloading RetroArch cores...${NC}"
+    mkdir -p "$HOME/.config/retroarch/cores"
+    if command -v wget >/dev/null; then
+        cd "$HOME/.config/retroarch/cores/"
+        wget -q -r -np -nd -R "index.html*" -A "*.zip" \
+            https://buildbot.libretro.com/nightly/linux/x86_64/latest/ 2>/dev/null || true
+        for z in *.zip; do [ -f "$z" ] && unzip -o "$z" && rm "$z"; done
+        cd - >/dev/null
+    fi
 fi
 
 # -------------------------------
@@ -1353,6 +1475,11 @@ echo -e "${GREEN}✓${NC} SGBU splash: $SPLASH_ENABLED"
 echo -e "${GREEN}✓${NC} Steam:       installed (GamepadUI enabled)"
 echo -e "${GREEN}✓${NC} Vulkan:      choice applied (option $VULKAN_CHOICE)"
 echo -e "${GREEN}✓${NC} Bluetooth:   enabled & started"
+if [ "$SKIP_CORES" = "yes" ]; then
+    echo -e "${YELLOW}!${NC} RetroArch cores: skipped (install later via Online Updater)"
+else
+    echo -e "${GREEN}✓${NC} RetroArch cores: downloaded"
+fi
 if [ -f "$SCRIPT_DIR/sgbu_logo.png" ]; then
     echo -e "${GREEN}✓${NC} Plymouth boot splash: installed from sgbu_logo.png (reboot to see it)"
 else

@@ -5,6 +5,26 @@ MODE="${1:---preview}"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/sgbu"
 CONFIG_FILE="$CONFIG_DIR/xmb.conf"
 
+# The raw Linux console (TERM=linux) has no truecolor. For backgrounds the
+# kernel only looks at the top bit of each channel, so our dark blues all turn
+# black. Detect it and fall back to the 16-colour palette + ASCII glyphs.
+IS_VT=0
+[ "${TERM:-}" = "linux" ] && IS_VT=1
+VT_BG=44
+if [ "$IS_VT" -eq 1 ]; then
+    CURSOR_GLYPH=">"
+    PARTICLE_GLYPH="."
+    RULE="$(printf '%60s' '' | tr ' ' '-')"
+    HINT_TEXT="Left/Right Category   Up/Down Select   Enter: Open   Esc: Exit"
+    DEFAULT_ICONS="ascii"
+else
+    CURSOR_GLYPH="❯"
+    PARTICLE_GLYPH="·"
+    RULE="────────────────────────────────────────────────────────────"
+    HINT_TEXT="← → Category   ↑ ↓ Select   Enter: Open   Esc: Exit"
+    DEFAULT_ICONS="unicode"
+fi
+
 if [ -r "$CONFIG_FILE" ]; then
     while IFS='=' read -r key value; do
         case "$key" in
@@ -57,7 +77,7 @@ fi
 CATEGORY_NAMES=(USERS SETTINGS PHOTO MUSIC VIDEO GAME NETWORK FRIENDS)
 CATEGORY_ICONS_UNICODE=("☺" "⚙" "▧" "♫" "▣" "◆" "◎" "☻")
 CATEGORY_ICONS_ASCII=("U" "S" "P" "M" "V" "G" "N" "F")
-ICON_STYLE="${SGBU_XMB_ICONS:-unicode}"
+ICON_STYLE="${SGBU_XMB_ICONS:-$DEFAULT_ICONS}"
 COLOR_STYLE="${SGBU_XMB_COLOR:-auto}"
 COLOR_OPTIONS=(auto blue purple green red cyan)
 ICON_OPTIONS=(unicode ascii)
@@ -104,6 +124,14 @@ set_background_color() {
             set_background_color "$month"
             return
             ;;
+    esac
+
+    case "$color" in
+        auto|blue) VT_BG=44 ;;
+        purple)    VT_BG=45 ;;
+        green)     VT_BG=42 ;;
+        red)       VT_BG=41 ;;
+        cyan)      VT_BG=46 ;;
     esac
 
     BG_GREEN_STEP=2
@@ -217,42 +245,9 @@ get_cpu_info() {
     printf '%s' "${cpu:-Unknown}"
 }
 
-get_gpu_info() {
-    local gpu="" device driver pci_id vendor
-    if command -v nvidia-smi >/dev/null 2>&1; then
-        gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1)
-    fi
-    if command -v lspci >/dev/null 2>&1; then
-        [ -n "$gpu" ] || gpu=$(lspci 2>/dev/null | awk -F ': ' '/VGA compatible controller|3D controller|Display controller/ {print $2; exit}')
-    fi
-
-    if [ -z "$gpu" ]; then
-        for device in /sys/class/drm/card[0-9]/device; do
-            [ -r "$device/uevent" ] || continue
-            driver=$(basename "$(readlink -f "$device/driver" 2>/dev/null)" 2>/dev/null || true)
-            pci_id=$(sed -n 's/^PCI_ID=//p' "$device/uevent" | head -n 1)
-            vendor="${pci_id%%:*}"
-            case "$vendor" in
-                1002) vendor="AMD" ;;
-                10DE) vendor="NVIDIA" ;;
-                8086) vendor="Intel" ;;
-                1AF4) vendor="Virtio" ;;
-                "") vendor="" ;;
-                *) vendor="PCI $vendor" ;;
-            esac
-            gpu="${vendor:-GPU}"
-            [ -n "$driver" ] && gpu="$gpu ($driver)"
-            [ -n "$pci_id" ] && gpu="$gpu [$pci_id]"
-            break
-        done
-    fi
-    printf '%s' "${gpu:-Unknown}"
-}
-
 OS_NAME=$(get_os_name)
 MEMORY_INFO=$(get_memory_info)
 CPU_INFO=$(get_cpu_info)
-GPU_INFO=$(get_gpu_info)
 CPU_THREADS=$(nproc --all 2>/dev/null || nproc 2>/dev/null || printf 'Unknown')
 if command -v lscpu >/dev/null 2>&1; then
     CPU_CORES=$(lscpu -p=CORE,SOCKET 2>/dev/null | awk -F, '
@@ -263,21 +258,6 @@ else
     CPU_CORES="$CPU_THREADS"
 fi
 CPU_CORES="${CPU_CORES:-$CPU_THREADS}"
-GPU_DRIVER=""
-GPU_DRIVER_VERSION=""
-GPU_VRAM="Unknown"
-GPU_VRAM_PERCENT="N/A"
-GPU_USAGE="N/A"
-GPU_TEMP="N/A"
-GPU2_INFO=""
-GPU2_DRIVER="Unknown"
-GPU2_DRIVER_VERSION="Unknown"
-GPU2_VRAM="Unknown"
-GPU2_USAGE="N/A"
-GPU2_TEMP="N/A"
-GPU_COUNT=0
-CARD_GPU_USAGE="N/A"
-declare -A GPU_IDLE_RESIDENCY=() GPU_IDLE_TIMESTAMP=()
 CPU_USAGE="N/A"
 CPU_TEMP="N/A"
 RAM_USAGE="Unknown"
@@ -330,174 +310,6 @@ get_temperature() {
     printf '%s' "${candidate:-N/A}"
 }
 
-get_card_temperature() {
-    local device="$1" vendor="$2" gpu_path hwmon hwmon_path input label value fallback=""
-    gpu_path=$(readlink -f "$device" 2>/dev/null || true)
-    if [ -z "$gpu_path" ]; then
-        printf 'N/A'
-        return
-    fi
-    for hwmon in "$device"/hwmon/hwmon* /sys/class/hwmon/hwmon*; do
-        [ -d "$hwmon" ] || continue
-        hwmon_path=$(readlink -f "$hwmon/device" 2>/dev/null || true)
-        case "$hwmon_path" in
-            "$gpu_path"|"$gpu_path"/*) ;;
-            *) continue ;;
-        esac
-        for input in "$hwmon"/temp*_input; do
-            [ -r "$input" ] || continue
-            value=$(<"$input")
-            [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -gt 0 ] && [ "$value" -lt 150000 ] || continue
-            label="${input%_input}_label"
-            [ -r "$label" ] && label=$(<"$label") || label=""
-            case "$vendor:${label,,}" in
-                AMD:*edge*|AMD:*junction*|Intel:*GPU*|Intel:*Package*)
-                    printf '%s' "$((value / 1000))"
-                    return
-                    ;;
-            esac
-            fallback="$value"
-        done
-    done
-    if [ -n "$fallback" ]; then
-        printf '%s' "$((fallback / 1000))"
-    else
-        printf 'N/A'
-    fi
-}
-
-get_card_gpu_usage() {
-    local device="$1" vendor="$2" card_path input usage rc6_file idle_ms now_ms previous_idle previous_time elapsed_ms idle_delta
-    card_path="${device%/device}"
-    CARD_GPU_USAGE="N/A"
-    case "$vendor" in
-        Intel)
-            for input in "$card_path/gt_busy_percent" "$device/gt_busy_percent"; do
-                [ -r "$input" ] || continue
-                usage=$(<"$input")
-                if [[ "$usage" =~ ^[0-9]+$ ]]; then
-                    CARD_GPU_USAGE="$usage"
-                    return
-                fi
-            done
-            rc6_file="$card_path/gt/gt0/rc6_residency_ms"
-            [ -r "$rc6_file" ] || rc6_file="$device/gt/gt0/rc6_residency_ms"
-            if [ -r "$rc6_file" ]; then
-                idle_ms=$(<"$rc6_file")
-                now_ms=$(awk '{ printf "%d", $1 * 1000 }' /proc/uptime)
-                if [[ "$idle_ms" =~ ^[0-9]+$ ]] && [[ "$now_ms" =~ ^[0-9]+$ ]]; then
-                    local card_index="${card_path##*card}"
-                    previous_idle="${GPU_IDLE_RESIDENCY[$card_index]:-}"
-                    previous_time="${GPU_IDLE_TIMESTAMP[$card_index]:-}"
-                    GPU_IDLE_RESIDENCY[$card_index]="$idle_ms"
-                    GPU_IDLE_TIMESTAMP[$card_index]="$now_ms"
-                    if [[ "$previous_idle" =~ ^[0-9]+$ ]] &&
-                        [[ "$previous_time" =~ ^[0-9]+$ ]] &&
-                        [ "$idle_ms" -ge "$previous_idle" ] &&
-                        [ "$now_ms" -gt "$previous_time" ]; then
-                        elapsed_ms=$((now_ms - previous_time))
-                        idle_delta=$((idle_ms - previous_idle))
-                        CARD_GPU_USAGE=$((100 - idle_delta * 100 / elapsed_ms))
-                        [ "$CARD_GPU_USAGE" -ge 0 ] || CARD_GPU_USAGE=0
-                        [ "$CARD_GPU_USAGE" -le 100 ] || CARD_GPU_USAGE=100
-                    fi
-                fi
-            fi
-            ;;
-        AMD|NVIDIA)
-            for input in "$device/gpu_busy_percent" "$card_path/gpu_busy_percent"; do
-                [ -r "$input" ] || continue
-                usage=$(<"$input")
-                if [[ "$usage" =~ ^[0-9]+$ ]]; then
-                    CARD_GPU_USAGE="$usage"
-                    return
-                fi
-            done
-            ;;
-    esac
-}
-
-get_gpu_driver() {
-    local device driver
-    for device in /sys/class/drm/card[0-9]/device; do
-        [ -e "$device/driver" ] || continue
-        driver=$(basename "$(readlink -f "$device/driver" 2>/dev/null)" 2>/dev/null || true)
-        if [ -n "$driver" ]; then
-            printf '%s' "$driver"
-            return
-        fi
-    done
-    printf 'Unknown'
-}
-
-get_gpu_driver_version() {
-    local driver="${1:-$GPU_DRIVER}" nvidia_index="${2:-}" version
-    if [ "$driver" != "Unknown" ] && command -v modinfo >/dev/null 2>&1; then
-        version=$(modinfo -F version "$driver" 2>/dev/null | head -n 1)
-        if [ -n "$version" ]; then
-            printf '%s' "$version"
-            return
-        fi
-    fi
-    if [ "$driver" = nvidia ] && command -v nvidia-smi >/dev/null 2>&1; then
-        if [ -n "$nvidia_index" ]; then
-            version=$(nvidia-smi --id="$nvidia_index" --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n 1)
-        else
-            version=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n 1)
-        fi
-        if [ -n "$version" ]; then
-            printf '%s' "$version"
-            return
-        fi
-    fi
-    case "$driver" in
-        nouveau|i915|xe|amdgpu)
-            uname -r
-            return
-            ;;
-    esac
-    printf 'Unknown'
-}
-
-get_gpu_vram() {
-    local device bytes nvidia_memory used total percent="N/A"
-    if command -v nvidia-smi >/dev/null 2>&1; then
-        nvidia_memory=$(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1)
-        if [ -n "$nvidia_memory" ]; then
-            used="${nvidia_memory%%,*}"
-            total="${nvidia_memory#*,}"
-            total="${total//[!0-9]/}"
-            used="${used//[!0-9]/}"
-            if [ "$total" -gt 0 ]; then
-                percent=$((used * 100 / total))
-            fi
-            printf '%s/%s MiB|%s' "$used" "$total" "$percent"
-            return
-        fi
-    fi
-    for device in /sys/class/drm/card[0-9]/device/mem_info_vram_total; do
-        [ -r "$device" ] || continue
-        bytes=$(<"$device")
-        if [[ "$bytes" =~ ^[0-9]+$ ]]; then
-            local used_file="${device%/*}/mem_info_vram_used"
-            if [ -r "$used_file" ]; then
-                used=$(<"$used_file")
-                if [[ "$used" =~ ^[0-9]+$ ]] && [ "$bytes" -gt 0 ]; then
-                    percent=$((used * 100 / bytes))
-                    printf '%s/%s GB|%s' \
-                        "$(awk -v bytes="$used" 'BEGIN { printf "%.1f", bytes / 1000000000 }')" \
-                        "$(awk -v bytes="$bytes" 'BEGIN { printf "%.1f", bytes / 1000000000 }')" \
-                        "$percent"
-                    return
-                fi
-            fi
-            awk -v bytes="$bytes" 'BEGIN { printf "%.1f GB|N/A", bytes / 1000000000 }'
-            return
-        fi
-    done
-    printf 'Unknown|N/A'
-}
-
 update_cpu_usage() {
     local total idle delta_total delta_idle
     read -r _ user nice system idle iowait irq softirq steal _ < /proc/stat
@@ -510,101 +322,6 @@ update_cpu_usage() {
     fi
     LAST_CPU_TOTAL="$total"
     LAST_CPU_IDLE="$idle"
-}
-
-update_gpu_usage() {
-    local device vendor_id vendor driver model nvidia_index=0 nvidia_stats nvidia_id
-    local usage="" vram_info temperature="N/A" driver_version
-    GPU_COUNT=0
-    GPU2_INFO=""
-    GPU2_DRIVER="Unknown"
-    GPU2_DRIVER_VERSION="Unknown"
-    GPU2_VRAM="Unknown"
-    GPU_USAGE="N/A"
-    GPU_TEMP="N/A"
-    GPU2_USAGE="N/A"
-    GPU2_TEMP="N/A"
-
-    for device in /sys/class/drm/card[0-9]/device; do
-        [ -d "$device" ] || continue
-        vendor_id=""
-        if [ -r "$device/vendor" ]; then
-            vendor_id=$(<"$device/vendor")
-        fi
-        case "${vendor_id,,}" in
-            0x1002) vendor=AMD ;;
-            0x8086) vendor=Intel ;;
-            0x10de) vendor=NVIDIA ;;
-            *) continue ;;
-        esac
-
-        driver=$(basename "$(readlink -f "$device/driver" 2>/dev/null)" 2>/dev/null || true)
-        model=""
-        if command -v lspci >/dev/null 2>&1; then
-            model=$(lspci -s "$(basename "$(readlink -f "$device")")" 2>/dev/null | awk -F ': ' '{print $NF}')
-        fi
-        model="${model:-$vendor GPU}"
-        usage=""
-        vram_info=""
-        temperature="N/A"
-        nvidia_id=""
-
-        if [ "$vendor" = NVIDIA ] && command -v nvidia-smi >/dev/null 2>&1; then
-            nvidia_id="$nvidia_index"
-            nvidia_index=$((nvidia_index + 1))
-            nvidia_stats=$(nvidia-smi --id="$nvidia_id" \
-                --query-gpu=temperature.gpu,utilization.gpu,memory.used,memory.total \
-                --format=csv,noheader,nounits 2>/dev/null | head -n 1)
-            if [ -n "$nvidia_stats" ]; then
-                IFS=',' read -r temperature usage vram_used vram_total <<< "$nvidia_stats"
-                temperature="${temperature//[!0-9]/}"
-                usage="${usage//[!0-9]/}"
-                vram_used="${vram_used//[!0-9]/}"
-                vram_total="${vram_total//[!0-9]/}"
-                [ -n "$temperature" ] || temperature=N/A
-                [ -n "$usage" ] || usage=N/A
-                if [[ "$vram_used" =~ ^[0-9]+$ ]] && [[ "$vram_total" =~ ^[0-9]+$ ]]; then
-                    vram_info="$((vram_used / 1024))/$((vram_total / 1024)) MiB"
-                fi
-            fi
-        else
-            temperature=$(get_card_temperature "$device" "$vendor")
-        fi
-        if [ -z "$usage" ]; then
-            get_card_gpu_usage "$device" "$vendor"
-            [ "$CARD_GPU_USAGE" = "N/A" ] || usage="$CARD_GPU_USAGE"
-        fi
-        driver="${driver:-Unknown}"
-        driver_version=$(get_gpu_driver_version "$driver" "$nvidia_id")
-        if [ -z "$vram_info" ] && [ -r "$device/mem_info_vram_total" ]; then
-            local vram_total_bytes vram_used_bytes
-            vram_total_bytes=$(<"$device/mem_info_vram_total")
-            vram_used_bytes=0
-            [ -r "$device/mem_info_vram_used" ] && vram_used_bytes=$(<"$device/mem_info_vram_used")
-            if [[ "$vram_total_bytes" =~ ^[0-9]+$ ]] && [[ "$vram_used_bytes" =~ ^[0-9]+$ ]]; then
-                vram_info="$(awk -v used="$vram_used_bytes" -v total="$vram_total_bytes" \
-                    'BEGIN { printf "%.1f/%.1f GB", used / 1000000000, total / 1000000000 }')"
-            fi
-        fi
-        [ -n "$vram_info" ] || vram_info="Shared"
-
-        if [ "$GPU_COUNT" -eq 0 ]; then
-            GPU_INFO="$model"
-            GPU_DRIVER="$driver"
-            GPU_DRIVER_VERSION="$driver_version"
-            GPU_USAGE="${usage:-N/A}"
-            GPU_TEMP="$temperature"
-            GPU_VRAM="$vram_info"
-        else
-            GPU2_INFO="$model"
-            GPU2_DRIVER="$driver"
-            GPU2_DRIVER_VERSION="$driver_version"
-            GPU2_VRAM="$vram_info"
-            GPU2_USAGE="${usage:-N/A}"
-            GPU2_TEMP="$temperature"
-        fi
-        GPU_COUNT=$((GPU_COUNT + 1))
-    done
 }
 
 update_system_metrics() {
@@ -628,7 +345,6 @@ update_system_metrics() {
     fi
     update_cpu_usage
     CPU_TEMP=$(get_temperature)
-    update_gpu_usage
 
     month=$(date +%m)
     if [ "$month" != "$CURRENT_MONTH" ]; then
@@ -658,41 +374,16 @@ make_usage_bar() {
 }
 
 draw_system_bars() {
-    local cpu_bar gpu_bar gpu2_bar ram_bar
+    local cpu_bar ram_bar
     cpu_bar=$(make_usage_bar "$CPU_USAGE")
-    gpu_bar=$(make_usage_bar "$GPU_USAGE")
-    gpu2_bar=$(make_usage_bar "$GPU2_USAGE")
     ram_bar=$(make_usage_bar "$RAM_PERCENT")
 
     paint_at 6 4
     printf '\033[K' > /dev/tty
     printf '\033[38;2;175;216;255mCPU %s  %s C' "$cpu_bar" "$CPU_TEMP" > /dev/tty
-    paint_at 7 4
-    printf '\033[K' > /dev/tty
-    printf '\033[38;2;175;216;255mGPU %s  %s C' "$gpu_bar" "$GPU_TEMP" > /dev/tty
-    paint_at 8 4
-    printf '\033[K' > /dev/tty
-    if [ "$GPU_COUNT" -gt 1 ]; then
-        printf '\033[38;2;175;216;255mGPU2 %s  %s C' "$gpu2_bar" "$GPU2_TEMP" > /dev/tty
-    fi
     paint_at 9 4
     printf '\033[K' > /dev/tty
     printf '\033[38;2;175;216;255mRAM %s  %s' "$ram_bar" "$RAM_USAGE" > /dev/tty
-}
-
-draw_gpu_info() {
-    local header_width=$((TERM_COLS - 8))
-    local gpu_line gpu2_line
-    gpu_line="GPU: $GPU_INFO | $GPU_DRIVER v$GPU_DRIVER_VERSION | VRAM $GPU_VRAM"
-    paint_at 4 4
-    printf '\033[K' > /dev/tty
-    printf '\033[38;2;175;216;255m%.*s' "$header_width" "$gpu_line" > /dev/tty
-    paint_at 5 4
-    printf '\033[K' > /dev/tty
-    if [ "$GPU_COUNT" -gt 1 ]; then
-        gpu2_line="GPU2: $GPU2_INFO | $GPU2_DRIVER v$GPU2_DRIVER_VERSION | VRAM $GPU2_VRAM"
-        printf '\033[38;2;175;216;255m%.*s' "$header_width" "$gpu2_line" > /dev/tty
-    fi
 }
 
 cycle_setting() {
@@ -722,19 +413,40 @@ cycle_setting() {
 }
 
 start_gyro_sensor() {
+    local reader_fd writer_fd
     if ! command -v python3 >/dev/null 2>&1 || [ ! -r "$GYRO_SENSOR" ]; then
         return
     fi
 
     coproc GYRO_SENSOR_PROCESS { python3 "$GYRO_SENSOR"; }
-    GYRO_FD="${GYRO_SENSOR_PROCESS[0]}"
     GYRO_PID="$GYRO_SENSOR_PROCESS_PID"
+    reader_fd="${GYRO_SENSOR_PROCESS[0]:-}"
+    writer_fd="${GYRO_SENSOR_PROCESS[1]:-}"
+
+    if [ -z "$reader_fd" ] || ! exec {GYRO_FD}<&"$reader_fd"; then
+        GYRO_FD=""
+        [ -z "$reader_fd" ] || exec {reader_fd}<&-
+        [ -z "$writer_fd" ] || exec {writer_fd}>&-
+        kill "$GYRO_PID" 2>/dev/null || true
+        wait "$GYRO_PID" 2>/dev/null || true
+        GYRO_PID=""
+        GYRO_STATUS="automatic drift (gyro unavailable)"
+        return
+    fi
+
+    exec {reader_fd}<&-
+    exec {writer_fd}>&-
 }
 
 stop_gyro_sensor() {
+    if [ -n "$GYRO_FD" ]; then
+        exec {GYRO_FD}<&-
+        GYRO_FD=""
+    fi
     if [ -n "$GYRO_PID" ]; then
         kill "$GYRO_PID" 2>/dev/null || true
         wait "$GYRO_PID" 2>/dev/null || true
+        GYRO_PID=""
     fi
 }
 
@@ -754,25 +466,43 @@ init_particles() {
 }
 
 read_gyro_updates() {
-    local line kind x y
+    local line kind x y read_status
     [ -n "$GYRO_FD" ] || return 0
 
-    while IFS= read -r -t 0.001 -u "$GYRO_FD" line; do
-        IFS='|' read -r kind x y <<< "$line"
-        case "$kind" in
-            STATUS)
-                if [ "$x" = "active" ]; then
-                    GYRO_STATUS="gyro active"
-                else
-                    GYRO_STATUS="automatic drift (gyro unavailable)"
-                fi
-                NEEDS_RENDER=1
-                ;;
-            MOTION)
-                [ -n "$x" ] && GYRO_X="$x"
-                [ -n "$y" ] && GYRO_Y="$y"
-                ;;
-        esac
+    while :; do
+        line=""
+        if IFS= read -r -t 0.001 -u "$GYRO_FD" line; then
+            IFS='|' read -r kind x y <<< "$line"
+            case "$kind" in
+                STATUS)
+                    if [ "$x" = "active" ]; then
+                        GYRO_STATUS="gyro active"
+                    else
+                        GYRO_STATUS="automatic drift (gyro unavailable)"
+                    fi
+                    NEEDS_RENDER=1
+                    ;;
+                MOTION)
+                    [ -n "$x" ] && GYRO_X="$x"
+                    [ -n "$y" ] && GYRO_Y="$y"
+                    ;;
+            esac
+        else
+            read_status=$?
+            if [ "$read_status" -gt 128 ]; then
+                return 0
+            fi
+
+            GYRO_STATUS="automatic drift (gyro unavailable)"
+            NEEDS_RENDER=1
+            exec {GYRO_FD}<&-
+            GYRO_FD=""
+            if [ -n "$GYRO_PID" ]; then
+                wait "$GYRO_PID" 2>/dev/null || true
+                GYRO_PID=""
+            fi
+            return 0
+        fi
     done
 }
 
@@ -820,7 +550,7 @@ update_particles() {
         fi
 
         paint_at "${PARTICLE_Y[$i]}" "${PARTICLE_X[$i]}"
-        printf '\033[38;2;116;177;222m·' > /dev/tty
+        printf '\033[38;2;116;177;222m%s' "$PARTICLE_GLYPH" > /dev/tty
     done
     PARTICLES_DRAWN=1
 }
@@ -849,6 +579,10 @@ first_item_in_category() {
 paint_at() {
     local row="$1"
     local col="$2"
+    if [ "$IS_VT" -eq 1 ]; then
+        printf '\033[%d;%dH\033[%dm' "$row" "$col" "$VT_BG" > /dev/tty
+        return
+    fi
     local red=$((BG_R + row / 2))
     local green=$((BG_G + row * BG_GREEN_STEP))
     local blue=$((BG_B + row * BG_BLUE_STEP))
@@ -892,7 +626,7 @@ render() {
         printf '%*s' "$TERM_COLS" '' > /dev/tty
     done
 
-    if [ "$TERM_COLS" -ge 80 ]; then
+    if [ "$TERM_COLS" -ge 80 ] && [ "$IS_VT" -eq 0 ]; then
         paint_at 12 "$((TERM_COLS - 11))"
         printf '\033[38;2;57;133;190m◦' > /dev/tty
         paint_at 15 "$((TERM_COLS - 20))"
@@ -909,7 +643,6 @@ render() {
     paint_at 3 4
     printf '\033[38;2;175;216;255mCPU: %.*s | %s cores / %s threads' \
         "$((header_width - 36))" "$CPU_INFO" "$CPU_CORES" "$CPU_THREADS" > /dev/tty
-    draw_gpu_info
     CLOCK_VALUE=""
     update_clock
     draw_system_bars
@@ -927,7 +660,7 @@ render() {
     paint_at 12 "$((start_col + CATEGORY_INDEX * 5))"
     printf '\033[1;97m%s' "$selected_category" > /dev/tty
     paint_at 13 4
-    printf '\033[38;2;111;185;242m────────────────────────────────────────────────────────────' > /dev/tty
+    printf '\033[38;2;111;185;242m%s' "$RULE" > /dev/tty
 
     for i in "${!ITEM_IDS[@]}"; do
         item_category=$(category_for_label "${ITEM_LABELS[$i]}")
@@ -962,7 +695,7 @@ render() {
             item_label="${ITEM_LABELS[$i]#*|}"
             if [ "$i" -eq "$SELECTED_ITEM" ]; then
                 paint_at "$row" 6
-                printf '\033[1;97m❯  %s' "$item_label" > /dev/tty
+                printf '\033[1;97m%s  %s' "$CURSOR_GLYPH" "$item_label" > /dev/tty
             else
                 paint_at "$row" 9
                 printf '\033[38;2;183;211;239m%s' "$item_label" > /dev/tty
@@ -976,7 +709,7 @@ render() {
     paint_at "$((TERM_ROWS - 3))" 4
     printf '\033[38;2;137;187;230mParticles: %s' "$GYRO_STATUS" > /dev/tty
     paint_at "$((TERM_ROWS - 2))" 4
-    printf '\033[38;2;137;187;230m← → Category   ↑ ↓ Select   Enter: Open   Esc: Exit\033[39m' > /dev/tty
+    printf '\033[38;2;137;187;230m%s\033[39m' "$HINT_TEXT" > /dev/tty
 }
 
 restore_terminal() {
@@ -985,8 +718,6 @@ restore_terminal() {
     printf '\033[0m\033[?25h\033[2J\033[H' > /dev/tty
 }
 
-GPU_DRIVER=$(get_gpu_driver)
-GPU_DRIVER_VERSION=$(get_gpu_driver_version)
 update_system_metrics
 
 SAVED_STTY=$(stty -g < /dev/tty)
@@ -1007,7 +738,6 @@ while true; do
     read_gyro_updates
     update_system_metrics
     if [ "$METRICS_UPDATED" -eq 1 ]; then
-        draw_gpu_info
         draw_system_bars
     fi
     update_clock
