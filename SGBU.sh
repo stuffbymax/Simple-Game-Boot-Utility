@@ -19,6 +19,7 @@ BOOTMENU="/usr/local/bin/bootmenu.sh"
 GAMEPAD_PYTHON="/usr/local/bin/gamepad_to_keys.py"
 DIAGNOSTIC="/usr/local/bin/diagnostic.sh"
 XMB_UI="/usr/local/bin/sgbu-xmb-ui.sh"
+XMB_DESKTOP="/usr/local/bin/sgbu-xmb-desktop.sh"
 LOG_FILE="$HOME/install_log.txt"
 
 # RetroArch core download: ask (default), or force with a flag / env var.
@@ -822,6 +823,7 @@ printf '%s\n' "$SPLASH_ENABLED" | sudo tee /etc/sgbu/splash.conf >/dev/null
 
 sudo rm -f /usr/local/bin/stick-calibrate.py
 sudo install -m 755 "$SCRIPT_DIR/xmb-ui.sh" "$XMB_UI"
+sudo install -m 755 "$SCRIPT_DIR/xmb-desktop.sh" "$XMB_DESKTOP"
 if [ -f "$SCRIPT_DIR/gyro-sensor.py" ]; then
     sudo install -m 755 "$SCRIPT_DIR/gyro-sensor.py" /usr/local/bin/sgbu-gyro-sensor.py
 else
@@ -836,6 +838,7 @@ NC='\033[0m'
 
 MAPPER="/usr/local/bin/gamepad_to_keys.py"
 XMB_UI="/usr/local/bin/sgbu-xmb-ui.sh"
+XMB_DESKTOP="/usr/local/bin/sgbu-xmb-desktop.sh"
 export SGBU_GYRO_SENSOR="/usr/local/bin/sgbu-gyro-sensor.py"
 MAPPER_PID=""
 
@@ -919,6 +922,48 @@ show_splash() {
     fi
     printf '\033[0;36mSGBU | SYSTEM OS\033[0m\n'
     sleep 1
+}
+
+launch_xmb_desktop() {
+    local session_file rc
+    if [ ! -x "$XMB_DESKTOP" ]; then
+        echo -e "${RED}Graphical XMB shell is not installed.${NC}"
+        return 1
+    fi
+    if [ -n "${DISPLAY:-}" ]; then
+        "$XMB_DESKTOP"
+        return $?
+    fi
+    if ! command -v xinit >/dev/null 2>&1 ||
+        ! command -v openbox >/dev/null 2>&1 ||
+        ! command -v yad >/dev/null 2>&1; then
+        echo -e "${RED}Graphical XMB needs existing xinit, Openbox, and YAD installs; using the terminal menu instead.${NC}"
+        return 1
+    fi
+
+    session_file=$(mktemp "$HOME/.sgbu-xmb-xinitrc.XXXXXX") || return 1
+    cat > "$session_file" <<XMBRC
+#!/usr/bin/env bash
+xset s off
+xset -dpms
+openbox --sm-disable &
+wm_pid=\$!
+sleep 1
+if command -v dbus-run-session >/dev/null 2>&1; then
+    dbus-run-session -- "$XMB_DESKTOP"
+else
+    "$XMB_DESKTOP"
+fi
+rc=\$?
+kill "\$wm_pid" 2>/dev/null || true
+wait "\$wm_pid" 2>/dev/null || true
+exit "\$rc"
+XMBRC
+    chmod 700 "$session_file"
+    xinit "$session_file" -- :0 vt"${XDG_VTNR:-1}"
+    rc=$?
+    rm -f "$session_file"
+    return "$rc"
 }
 
 cleanup() {
@@ -1063,10 +1108,20 @@ if [ -x "$MAPPER" ]; then
     MAPPER_PID=$!
 fi
 
+# Start the graphical XMB shell on the boot TTY. If it cannot start or is
+# closed, continue into the existing terminal boot menu below.
+if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -x "$XMB_DESKTOP" ]; then
+    launch_xmb_desktop || true
+fi
+
 while true; do
     ITEMS=()
     ACTIONS=()
     i=1
+
+    ITEMS+=("$i" "APPLICATIONS|Launch Graphical XMB")
+    ACTIONS+=("xmb-desktop")
+    ((i++))
 
     if command -v retroarch >/dev/null; then
         ITEMS+=("$i" "GAME|RetroArch")
@@ -1127,6 +1182,10 @@ while true; do
     ACTION="${ACTIONS[$((CHOICE-1))]}"
 
     case "$ACTION" in
+        xmb-desktop)
+            launch_xmb_desktop || read -rp "Press Enter to return to the menu..."
+            ;;
+
         steam_gamepadui:*)
             [ -n "$MAPPER_PID" ] && kill $MAPPER_PID 2>/dev/null
             STEAM_BIN="${ACTION#steam_gamepadui:}"

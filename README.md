@@ -14,7 +14,7 @@ Scripts to create an **automatic boot menu** on TTY1, integrate gamepad support,
 | `install_sgbu_arch.sh` | 🟡 **Deprecated** | Arch-only installer. Being phased out in favor of `SGBU.sh` now that the multi-distro script has full feature parity. Still functional, but won't receive new features going forward. |
 | `SGBU-debian-testing.sh` / `SGBU-debian-old.sh` | 🗄️ **Deprecated / archived** | Early Debian-specific experiments, superseded by `SGBU.sh`. Kept in `old/` for reference only — do not use for new installs. |
 
-> `SGBU.sh` remains the core installer and boot-menu action script. The boot UI implementation has been moved out of the core script into `xmb-ui.sh`, which is installed and launched by the boot menu. Run `bash test_ui.sh` to preview the UI without installing the boot menu.
+> `SGBU.sh` remains the installer and boot-menu action script. The graphical XMB shell lives in `xmb-desktop.sh`; `xmb-ui.sh` remains the terminal fallback. Run `bash test_ui.sh` from an X11 desktop to preview the graphical shell, or from a text-only terminal for the terminal preview.
 
 If you're starting fresh, **run `SGBU.sh`**.
 
@@ -23,7 +23,7 @@ If you're starting fresh, **run `SGBU.sh`**.
 ## Features
 
 * **Automatic Boot Menu** (`bootmenu.sh`, installed to `/usr/local/bin/`)
-  `SGBU.sh` handles installation and game/session actions; the UI itself lives in `xmb-ui.sh` and is launched by the boot menu. During installation, you can choose whether to show the optional SGBU splash screen before the XMB UI. To customize the splash, place text or ASCII art in `/etc/sgbu/splash.txt`. It presents a horizontal row of category icons with vertically navigable items on TTY1. It shows the operating system, CPU model/core/thread counts, live CPU usage and temperature, RAM usage/capacity, and a live clock/date (`YYYY/MM/DD HH:MM`). Unavailable readings display as `N/A`. The Settings category lets you cycle the background color and icon set; choices are saved in `~/.config/sgbu/xmb.conf`. The background color changes by month in Auto mode; background particles respond to compatible PS3/PS4 gyro input when Linux exposes it, otherwise they move automatically. Navigate categories with left/right and items with up/down; Enter selects or changes a setting.
+  `SGBU.sh` can launch the graphical XMB shell on TTY1 using Xorg and Openbox. It discovers installed applications from XDG `.desktop` entries (including Flatpak exports), groups them into categories, and launches them as normal windows without closing the shell. The graphical shell requires YAD, Xorg/Xinit, and Openbox to be installed already; SGBU does not install YAD or Openbox. If a requirement is missing, it uses the terminal boot menu instead. This is an early desktop-shell foundation, not a complete replacement for all XFCE features. The separate terminal UI (`xmb-ui.sh`) remains the fallback and shows system information, live metrics, clock/date, and basic appearance settings.
 
 * **Multi-Distro Package Handling**
   Detects Arch (`pacman`), Debian/Ubuntu (`apt-get`), or Gentoo (`emerge`) and installs the right package names for each — base tools, Vulkan drivers, and Steam.
@@ -74,17 +74,17 @@ reboot
 
 Run it **from inside the cloned repo** — the installer looks for `conf/` and `ps4-fix.sh` next to itself, so those steps only work if the whole repo is present, not just the script on its own.
 
-After reboot, the boot menu appears automatically on TTY1, showing all detected sessions and supported apps.
+After reboot, the graphical XMB shell starts automatically on TTY1. Close it to return to the terminal boot menu and access the remaining game/session actions.
 
-To preview the XMB interface without installing the boot menu or launching anything, run `bash test_ui.sh` from the repository on a local terminal or an interactive SSH session.
+To preview the graphical shell without installing the boot menu, run `bash test_ui.sh` from an X11 desktop. YAD is required. From a text-only terminal, the same command opens the terminal UI preview instead.
 
-Customize the preview or boot menu with environment variables:
+The terminal UI accepts appearance overrides with environment variables:
 
 ```bash
-SGBU_XMB_COLOR=purple SGBU_XMB_ICONS=ascii bash test_ui.sh
+SGBU_XMB_COLOR=purple SGBU_XMB_ICONS=ascii bash xmb-ui.sh --preview
 ```
 
-`SGBU_XMB_COLOR` accepts `auto` (monthly colors), `blue`, `purple`, `green`, `red`, or `cyan`. `SGBU_XMB_ICONS` accepts `unicode` or `ascii`. In the UI, select **Settings → Background Color** or **Icon Set** and press Enter to cycle options; changes persist in `~/.config/sgbu/xmb.conf`. Environment variables override the saved choices for that process. Hardware sensors and detailed GPU information depend on what the OS and installed drivers expose; unavailable readings display as `N/A` or `Unknown`.
+`SGBU_XMB_COLOR` accepts `auto` (monthly colors), `blue`, `purple`, `green`, `red`, or `cyan`. `SGBU_XMB_ICONS` accepts `unicode` or `ascii`. In the terminal UI, select **Settings → Background Color** or **Icon Set** and press Enter to cycle options; changes persist in `~/.config/sgbu/xmb.conf`. Environment variables override the saved choices for that process. The graphical shell currently has its own fixed styling. Hardware sensors and detailed GPU information depend on what the OS and installed drivers expose; unavailable readings display as `N/A` or `Unknown`.
 
 ---
 
@@ -94,6 +94,7 @@ SGBU_XMB_COLOR=purple SGBU_XMB_ICONS=ascii bash test_ui.sh
 | -------------------------------- | ----------------------------------------------------- |
 | `/usr/local/bin/bootmenu.sh`      | Boot menu action/launcher script                      |
 | `/usr/local/bin/sgbu-xmb-ui.sh`   | XMB-style interface, separated from the SGBU core script |
+| `/usr/local/bin/sgbu-xmb-desktop.sh` | Graphical XMB application shell                       |
 | `/usr/local/bin/sgbu-gyro-sensor.py` | Optional Sony controller gyro reader                 |
 | `/usr/local/bin/gamepad_to_keys.py` | Python gamepad-to-keyboard mapper                    |
 | `/usr/local/bin/diagnostic.sh`    | System diagnostics script                              |
