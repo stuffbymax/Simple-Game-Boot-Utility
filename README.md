@@ -134,5 +134,5 @@ See `todo.md` for planned work.
 ---
 
 ## Screenshots
+<img width="1909" height="1022" alt="image" src="https://github.com/user-attachments/assets/52badd78-07ba-4eb6-8243-4abd5ffddfcc" />
 
-<img width="1912" height="1005" alt="image" src="https://github.com/user-attachments/assets/8c392087-8ba0-4137-b247-f74bbbd7fa5b" />
